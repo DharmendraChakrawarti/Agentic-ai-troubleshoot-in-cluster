@@ -52,7 +52,7 @@ pipeline {
     parameters {
         choice(
             name: 'LLM_PROVIDER',
-            choices: ['gemini', 'openai', 'anthropic', 'grok', 'groq'],
+            choices: ['grok', 'groq', 'gemini', 'openai', 'anthropic'],
             description: 'LLM provider matching your Jenkins llm-api-key credential'
         )
         string(
