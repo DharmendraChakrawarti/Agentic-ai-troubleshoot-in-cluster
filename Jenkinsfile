@@ -301,10 +301,10 @@ pipeline {
                             REMOTE_URL=$(git remote get-url origin)
                             if [ -n "${GITHUB_TOKEN:-}" ] && echo "$REMOTE_URL" | grep -q "^https://"; then
                                 AUTH_URL=$(echo "$REMOTE_URL" | sed "s|^https://|https://x-access-token:${GITHUB_TOKEN}@|")
-                                git pull --rebase "$AUTH_URL" main || true
+                                git pull --rebase --autostash "$AUTH_URL" main || true
                                 git push "$AUTH_URL" HEAD:main
                             else
-                                git pull --rebase origin main || true
+                                git pull --rebase --autostash origin main || true
                                 git push origin HEAD:main
                             fi
                         '''
