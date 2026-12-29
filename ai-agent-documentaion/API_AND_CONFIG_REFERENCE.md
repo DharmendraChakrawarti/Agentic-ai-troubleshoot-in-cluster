@@ -14,7 +14,7 @@
 {
   "status": "ok",
   "llm_provider": "gemini",
-  "llm_model": "gemini-2.5-flash",
+  "llm_model": "gemini-3.5-flash-lite",
   "llm_configured": true,
   "k8s_enabled": true,
   "allowed_namespaces": ["dcmusic", "monitoring"],
@@ -30,7 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | `LLM_PROVIDER` | `gemini` | `ConfigMap` (`ai-troubleshoot-agent-config`) | `gemini`, `openai`, `anthropic`, `grok`, `groq` |
 | `LLM_API_KEY` | `""` | `Secret` (`ai-agent-secret`, key `llm-api-key`, `optional: true`) | Also checks `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY`, `GROQ_API_KEY`. Empty → fallback mode |
-| `LLM_MODEL` | provider default | Optional `ConfigMap` patch | Defaults: `gemini-2.5-flash`, `gpt-4o-mini`, `claude-3-5-haiku-latest`, `grok-3-mini`, `llama-3.3-70b-versatile` |
+| `LLM_MODEL` | provider default | Optional `ConfigMap` patch | Defaults: `gemini-3.5-flash-lite`, `gpt-4o-mini`, `claude-3-5-haiku-latest`, `grok-3-mini`, `llama-3.3-70b-versatile` |
 | `LLM_BASE_URL` | provider default | Optional `ConfigMap` patch | OpenAI-compatible `/v1` base URL override (trailing slash trimmed) |
 | `PROMETHEUS_URL` | `http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090` | `ConfigMap` | Use `http://127.0.0.1:9090` locally |
 | `LOKI_URL` | `http://loki.monitoring.svc.cluster.local:3100` | `ConfigMap` | Use `http://127.0.0.1:3100` locally |

@@ -137,6 +137,7 @@ Every component of this production infrastructure is documented with runbooks an
 
 | Guide | Description |
 | :--- | :--- |
+| 🤖 **[ai-agent-documentaion/README.md](ai-agent-documentaion/README.md)** | **AI Alert Troubleshooting Agent**: Read-only FastAPI + Gemini/Groq/Grok/OpenAI/Anthropic agent wired to Alertmanager, Prometheus, Loki, K8s API, and Slack (`Jenkinsfile.ai-agent.aws`). |
 | 🎓 **[interview-pov.md](Documentation/interview-pov.md)** | **DevOps Interview Preparation Guide**: Senior/Lead questions, answers, architecture decisions, and real-world STAR war stories. |
 | 🐙 **[ARGOCD_SETUP.md](Documentation/ARGOCD_SETUP.md)** | **GitOps Delivery**: ArgoCD installation (Server-Side Apply), Application CRDs, sync policies, and rollbacks. |
 | 📊 **[MONITORING_SETUP.md](Documentation/MONITORING_SETUP.md)** | **Observability Setup Guide**: Architecture diagram, installation, Loki logging, Grafana dashboards, and Slack alert routing. |

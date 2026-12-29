@@ -6,7 +6,7 @@ metadata:
   labels:
     app: ai-troubleshoot-agent
 data:
-  LLM_PROVIDER: "grok"
+  LLM_PROVIDER: "gemini"
   PROMETHEUS_URL: "http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
   LOKI_URL: "http://loki.monitoring.svc.cluster.local:3100"
   ALERTMANAGER_URL: "http://prometheus-kube-prometheus-alertmanager.monitoring.svc.cluster.local:9093"

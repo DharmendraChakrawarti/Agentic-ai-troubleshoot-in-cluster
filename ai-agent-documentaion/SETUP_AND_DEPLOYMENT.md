@@ -14,11 +14,20 @@ Switch providers using `LLM_PROVIDER` (no code changes needed):
 
 | `LLM_PROVIDER` | API Protocol | Default Base URL | Default Model | Env Key Fallbacks |
 | :--- | :--- | :--- | :--- | :--- |
-| `gemini` | Gemini REST (`v1beta`) | `generativelanguage.googleapis.com` | `gemini-2.5-flash` | `LLM_API_KEY`, `GEMINI_API_KEY` |
+| `gemini` | Gemini REST (`v1beta`) | `generativelanguage.googleapis.com` | `gemini-3.5-flash-lite` | `LLM_API_KEY`, `GEMINI_API_KEY` |
 | `openai` | OpenAI Chat Completions | `https://api.openai.com/v1` | `gpt-4o-mini` | `LLM_API_KEY`, `OPENAI_API_KEY` |
 | `anthropic` | Anthropic Messages | `https://api.anthropic.com/v1/messages` | `claude-3-5-haiku-latest` | `LLM_API_KEY`, `ANTHROPIC_API_KEY` |
 | `grok` | OpenAI-compatible | `https://api.x.ai/v1` | `grok-3-mini` | `LLM_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY` |
 | `groq` | OpenAI-compatible | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` | `LLM_API_KEY`, `GROQ_API_KEY` |
+
+### Free-Tier Recommendation
+- **Google Gemini** (`https://aistudio.google.com/apikey`): best overall for tool-calling + RCA quality. Both legacy `AIza...` and newer `AQ....` auth key formats work natively.
+- **Groq** (`https://console.groq.com/keys`, `gsk_...`): fast free tier, OpenAI-compatible.
+
+### Pipeline Execution Order (AWS)
+- **Existing cluster:** run **`Jenkinsfile.ai-agent.aws`** only.
+- **Fresh account:** `Jenkinsfile.infra` → `Jenkinsfile` → `Jenkinsfile.ai-agent.aws` (optional updates later).
+- **Teardown:** `Jenkinsfile.infra.delete`.
 
 ### Custom OpenAI-Compatible Endpoint / Proxy
 If your API key comes from a third-party gateway (note: official **xAI** keys start with `xai-`, official **Groq** keys start with `gsk_`; a `grok_...` prefix likely comes from a custom provider/proxy), set:

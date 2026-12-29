@@ -7,16 +7,17 @@
 cd ai-agent
 python3 -m unittest discover -s tests -v
 ```
-Tests covered in `ai-agent/tests/test_agent.py` (9 total):
+Tests covered in `ai-agent/tests/test_agent.py` (10 total):
 1. `test_dedicated_alert_runbooks_cover_all_rules` — verifies all 16 Prometheus + Loki alert rules map to `ai-agent/runbooks/`
 2. `test_dedup_cooldown_and_clear` — TTL cooldown and clear-on-resolved
 3. `test_fallback_mode_without_api_key` — deterministic triage when no LLM key is set
 4. `test_grok_and_groq_provider_defaults` — `grok`/`groq` defaults and `LLM_BASE_URL` override
 5. `test_k8s_404_pod_falls_back_to_namespace_list` — handles replaced/deleted pod names gracefully
 6. `test_k8s_namespace_allowlist` — blocks access outside `ALLOWED_NAMESPACES` (e.g. `kube-system`)
-7. `test_parse_sample_alert_and_llm_flow` — end-to-end sample alert, tool-calling, secret redaction, Slack formatting
-8. `test_secret_redaction` — Slack webhooks, JWTs, Bearer tokens, AWS keys, JDBC creds, `password`/`api_key`, and LLM keys (`grok_`, `xai-`, `gsk_`)
-9. `test_truncate_text` — output bounding
+7. `test_large_k8s_output_never_breaks_json_or_fallback` — ensures oversized K8s diagnostics stay valid JSON and never break fallback triage
+8. `test_parse_sample_alert_and_llm_flow` — end-to-end sample alert, tool-calling, secret redaction, Slack formatting
+9. `test_secret_redaction` — Slack webhooks, JWTs, Bearer tokens, AWS keys, JDBC creds, `password`/`api_key`, and LLM keys (`grok_`, `xai-`, `gsk_`)
+10. `test_truncate_text` — output bounding
 
 ### Jenkins In-Container Test Run
 `Jenkinsfile.ai-agent.aws` runs the exact same suite inside the built image:
@@ -72,7 +73,12 @@ curl -s http://127.0.0.1:9093/api/v2/status | python3 -m json.tool | grep -A 8 a
 | Symptom | Cause | Fix |
 | :--- | :--- | :--- |
 | Agent always returns `mode: "fallback"` | `llm-api-key` secret missing, empty, or LLM API call returned 4xx/5xx | Check `kubectl logs -n monitoring -l app=ai-troubleshoot-agent` for the redacted HTTP error; verify `/healthz` shows `"llm_configured": true`. |
-| `401` / `API key not valid` with `grok_` key | `grok_...` is not the official xAI (`xai-`) or Groq (`gsk_`) prefix, or `LLM_BASE_URL` / `LLM_MODEL` doesn't match the key's provider | Confirm the exact `/v1` base URL and model name from your provider dashboard and pass them via `LLM_BASE_URL` and `LLM_MODEL`. |
+| `gemini HTTP 404: models/gemini-2.5-flash is no longer available to new users` | Legacy default model deprecated for newer Google AI Studio accounts | Fixed — default updated to `gemini-3.5-flash-lite` (commit `8aab0ae`), or patch `LLM_MODEL` in `ai-troubleshoot-agent-config` and restart. |
+| `401` / `400 Incorrect API key` with `grok_` key on `api.x.ai` | `grok_...` is not the official xAI (`xai-`) or Groq (`gsk_`) prefix | Use a real `xai-` key for `grok`, a free `AQ.`/`AIza` key for `gemini`, a `gsk_` key for `groq`, or set the custom provider's `LLM_BASE_URL` + `LLM_MODEL`. |
+| `JSONDecodeError: Invalid control character at char 2800` in fallback mode | Legacy truncation sliced serialized JSON and inserted a raw `\n` | Fixed (commit `fc7557a` / `ef202cc`) — `execute_raw()` returns redacted dicts directly, and `execute()` always returns valid JSON. |
+| Slack webhook URL appeared in pod logs | `httpx` logs full request URLs at `INFO` level | Fixed (commit `90606fc`) — `logging.getLogger("httpx").setLevel(logging.WARNING)` in `app/main.py`. Rotate webhook URL if previously copied from logs. |
+| `Jenkinsfile` Stage 8 `cannot pull with rebase: You have unstaged changes` / `403` | Build left unstaged files; `github-token` PAT lacked write access to the new repo | Fixed `--autostash` in `Jenkinsfile` (commit `6c10bb9`). Grant `Contents: Read and write` on this repo in your GitHub PAT and update Jenkins credential `github-token`. |
+| Trivy `no space left on device` writing `/tmp/trivy-*/javadb.tar.gz` | Jenkins `/tmp` ran out of space downloading the 975 MiB Java DB | Run `sudo rm -rf /tmp/trivy-* && docker system prune -f` on the Jenkins server (or point `TMPDIR` to a larger disk). |
 | Updating `LLM_API_KEY` or `LLM_PROVIDER` had no effect | Pods only read `ConfigMap`/`Secret` env vars at startup | Run `kubectl rollout restart deployment/ai-troubleshoot-agent -n monitoring` (`Jenkinsfile.ai-agent.aws` and `monitoring/install.sh` do this automatically). |
 | No RCA posted to Slack (`slack_posted: false`) | `alertmanager-slack-secret` missing or still holds `PLACEHOLDER` | Update secret with real webhook URL and restart the agent deployment. |
 | IDE shows `Unexpected keyword argument 'runbook' in RCAReport.__init__` | Stale Python language server cache | Run **Command Palette → `Python: Restart Language Server`** or **`Developer: Reload Window`**. `runbook: str = ""` is present in `ai-agent/app/models.py`. |

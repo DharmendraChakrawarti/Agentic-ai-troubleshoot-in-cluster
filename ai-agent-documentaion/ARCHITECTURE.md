@@ -72,7 +72,7 @@ ai-agent/
 │   ├── oomkilled.json
 │   └── db_pool_exhausted.json
 └── tests/
-    └── test_agent.py         # Pure-stdlib unittest suite (9 tests)
+    └── test_agent.py         # Pure-stdlib unittest suite (10 tests)
 ```
 
 ---
@@ -112,7 +112,8 @@ ai-agent/
 - **Strictly read-only RBAC:** `ai-agent/k8s/rbac.yaml` grants only `get`/`list` on `pods`, `pods/log`, `events`, `services`, `namespaces`, `deployments`, `replicasets`, `statefulsets`, and `daemonsets`. **No write verbs and no `secrets` access.**
 - **Namespace allowlist:** `ALLOWED_NAMESPACES` restricts K8s API reads to `dcmusic,monitoring`.
 - **Container hardening:** Non-root (`UID/GID 10001`), `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, writable `emptyDir` mounted only at `/tmp`.
-- **Secret redaction (`app/redact.py`):** Redacts Slack webhooks, JWTs, Bearer tokens, AWS keys (`AKIA`/`ASIA`), LLM keys (`xai-`, `gsk_`, `grok_`, `sk-`), JDBC URL passwords, and generic `password`/`secret`/`api_key`/`token` key-value pairs before sending data to LLMs, Slack, or logs.
+- **Secret redaction (`app/redact.py`) & log safety:** Recursively redacts Slack webhooks, JWTs, Bearer tokens, AWS keys (`AKIA`/`ASIA`), LLM keys (`xai-`, `gsk_`, `grok_`, `sk-`), JDBC URL passwords, and generic `password`/`secret`/`api_key`/`token` key-value pairs before sending data to LLMs, Slack, or logs. `httpx` INFO logging is silenced in `app/main.py` so Slack webhook URLs are never printed to pod logs.
+- **Valid-JSON truncation & raw fallback:** `ToolRegistry.execute()` shrinks embedded log fields first and always wraps oversized responses in valid JSON, while internal fallback triage uses `ToolRegistry.execute_raw()` (recursively redacted Python `dict`) so oversized outputs can never raise `JSONDecodeError`.
 - **Event-loop safety:** `POST /analyze` runs blocking HTTP/K8s calls via `run_in_threadpool` so `/healthz` and `/readyz` stay responsive during investigations.
 - **LogQL sanitization:** Fallback LogQL filters strip unexpected characters from `namespace` and `container`.
 - **GitOps-safe recommendations:** System prompt and runbooks instruct the agent to recommend Git commits against `helm/dcmusic/values.yaml` (synced by ArgoCD) rather than direct `kubectl patch` mutations.
