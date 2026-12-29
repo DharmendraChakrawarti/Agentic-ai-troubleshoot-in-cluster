@@ -1,0 +1,24 @@
+{
+  "version": "4",
+  "status": "firing",
+  "receiver": "ai-agent",
+  "alerts": [
+    {
+      "status": "firing",
+      "fingerprint": "demo-oomkilled-001",
+      "labels": {
+        "alertname": "ContainerOOMKilled",
+        "severity": "critical",
+        "namespace": "dcmusic",
+        "pod": "dcmusic-backend-6d9f7b-x2k9p",
+        "container": "backend",
+        "team": "dcmusic"
+      },
+      "annotations": {
+        "summary": "Container backend OOMKilled in pod dcmusic-backend-6d9f7b-x2k9p",
+        "description": "Container backend in pod dcmusic-backend-6d9f7b-x2k9p (namespace dcmusic) was terminated due to Out Of Memory (OOMKilled)."
+      },
+      "startsAt": "2026-12-29T12:00:00Z"
+    }
+  ]
+}

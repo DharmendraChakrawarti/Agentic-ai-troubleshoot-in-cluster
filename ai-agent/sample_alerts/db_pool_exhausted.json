@@ -1,0 +1,24 @@
+{
+  "version": "4",
+  "status": "firing",
+  "receiver": "ai-agent",
+  "alerts": [
+    {
+      "status": "firing",
+      "fingerprint": "demo-hikari-001",
+      "labels": {
+        "alertname": "DBConnectionPoolExhausted",
+        "severity": "critical",
+        "namespace": "dcmusic",
+        "pod": "dcmusic-backend-6d9f7b-m4q1z",
+        "container": "backend",
+        "team": "dcmusic"
+      },
+      "annotations": {
+        "summary": "HikariCP database connection pool near saturation",
+        "description": "Backend pod dcmusic-backend-6d9f7b-m4q1z HikariCP pool is >85% utilized or has >5 pending threads waiting for RDS MySQL connections."
+      },
+      "startsAt": "2026-12-29T12:05:00Z"
+    }
+  ]
+}

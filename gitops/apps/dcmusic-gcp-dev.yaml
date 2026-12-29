@@ -1,0 +1,56 @@
+# ==============================================================
+#  ArgoCD Application — DC Music GCP (GKE) DEV Environment
+# ==============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dcmusic-gcp-dev
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: dcmusic
+    app.kubernetes.io/env: dev
+    app.kubernetes.io/cloud: gcp
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/DharmendraChakrawarti/Prod_DevOps_Observability.git
+    targetRevision: main
+    path: helm/dcmusic
+    helm:
+      valueFiles:
+        - values.yaml
+        - values-gcp-dev.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: dcmusic
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+
+  ignoreDifferences:
+    - group: ""
+      kind: Secret
+      name: dcmusic-gcp-dev-backend-secret
+      jsonPointers:
+        - /data
+        - /stringData
+    - group: ""
+      kind: Secret
+      name: dcmusic-backend-secret
+      jsonPointers:
+        - /data
+        - /stringData

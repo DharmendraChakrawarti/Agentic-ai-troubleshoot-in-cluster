@@ -1,0 +1,450 @@
+// =============================================================
+//  JENKINSFILE.AI-AGENT.AWS — CI/CD Pipeline for AI Troubleshooter
+// =============================================================
+//
+//  WHAT THIS PIPELINE DOES (8 stages):
+//  -------------------------------------
+//  1.  Checkout          → Pulls latest code from GitHub
+//  2.  AWS Setup         → Gets AWS Account ID, ensures ECR repo exists
+//  3.  Docker Build      → Builds dcmusic-ai-agent image (build number + latest)
+//  4.  Unit Tests        → Runs unittest inside the built container
+//  5.  Security Scan     → Trivy vulnerability scan (skips cleanly if Trivy missing)
+//  6.  Push to ECR       → Pushes image to AWS ECR (build number + latest)
+//  7.  Deploy to EKS     → Applies ai-agent/k8s manifests, syncs llm-api-key secret,
+//                          and updates Alertmanager webhook (preserving Grafana URL)
+//  8.  Verify Rollout    → Waits for rollout, checks /healthz & /analyze dry-run
+//
+//  NOTE: Deploys ONLY the AI Troubleshooting Agent onto your
+//        existing AWS EKS cluster — does NOT touch Terraform,
+//        Loki, Promtail, Grafana dashboards, or DC Music pods.
+//
+//  PREREQUISITES (Jenkins):
+//  -------------------------------------------------
+//  1. Credentials:
+//     - 'aws-credentials'   → AWS Access Key + Secret Key (already configured)
+//     - 'llm-api-key'       → Secret text (optional: LLM API key; fallback mode if absent)
+//     - 'slack-webhook-url' → Secret text (optional: only if cluster lacks alertmanager-slack-secret)
+//
+//  2. Tools on Jenkins agent:
+//     - Docker
+//     - AWS CLI v2
+//     - kubectl
+//     - helm v3
+//     - Trivy (optional, for image vulnerability scan)
+//
+// =============================================================
+
+pipeline {
+    agent any
+
+    // ---------------------------------------------------------
+    // OPTIONS — Safe build guardrails
+    // ---------------------------------------------------------
+    options {
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+    }
+
+    // ---------------------------------------------------------
+    // PARAMETERS — Select LLM provider without editing code
+    // ---------------------------------------------------------
+    parameters {
+        choice(
+            name: 'LLM_PROVIDER',
+            choices: ['gemini', 'openai', 'anthropic', 'grok', 'groq'],
+            description: 'LLM provider matching your Jenkins llm-api-key credential'
+        )
+        string(
+            name: 'LLM_MODEL',
+            defaultValue: '',
+            description: 'Optional model override (leave blank for provider default)'
+        )
+        string(
+            name: 'LLM_BASE_URL',
+            defaultValue: '',
+            description: 'Optional OpenAI-compatible base URL (e.g. https://api.x.ai/v1 or custom endpoint)'
+        )
+        booleanParam(
+            name: 'UPDATE_ALERTMANAGER',
+            defaultValue: true,
+            description: 'Update Alertmanager webhook route to send firing alerts to ai-agent in parallel with Slack'
+        )
+        booleanParam(
+            name: 'RUN_SMOKE_TEST',
+            defaultValue: true,
+            description: 'Run in-cluster /healthz and /analyze?post_slack=false smoke test'
+        )
+    }
+
+    // ---------------------------------------------------------
+    // ENVIRONMENT — Global variables matching AWS Jenkinsfile
+    // ---------------------------------------------------------
+    environment {
+        AWS_REGION       = 'ap-south-1'
+        PROJECT_NAME     = 'dcmusic'
+        EKS_CLUSTER_NAME = 'dcmusic-eks'
+        ENVIRONMENT      = 'dev'
+        MON_NAMESPACE    = 'monitoring'
+        ECR_REPO_NAME    = 'dcmusic-ai-agent'
+    }
+
+    // ---------------------------------------------------------
+    // PIPELINE STAGES
+    // ---------------------------------------------------------
+    stages {
+
+        // =====================================================
+        // STAGE 1: CHECKOUT CODE
+        // =====================================================
+        stage('Checkout') {
+            steps {
+                echo '📥 Pulling latest code from GitHub...'
+                checkout scm
+            }
+        }
+
+        // =====================================================
+        // STAGE 2: AWS SETUP
+        // =====================================================
+        // Dynamically fetches AWS Account ID via STS, constructs
+        // ECR repository URL, and creates the repo if missing.
+        // =====================================================
+        stage('AWS Setup') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+                    script {
+                        env.AWS_ACCOUNT_ID = sh(
+                            script: "aws sts get-caller-identity --query Account --output text",
+                            returnStdout: true
+                        ).trim()
+
+                        env.ECR_REGISTRY = "${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com"
+                        env.ECR_AI_AGENT = "${env.ECR_REGISTRY}/${env.ECR_REPO_NAME}"
+
+                        sh """
+                            aws ecr describe-repositories --repository-names ${ECR_REPO_NAME} --region ${AWS_REGION} >/dev/null 2>&1 || \\
+                            aws ecr create-repository --repository-name ${ECR_REPO_NAME} --region ${AWS_REGION} \\
+                                --image-scanning-configuration scanOnPush=false
+                        """
+
+                        echo "✅ AWS Account ID: ${env.AWS_ACCOUNT_ID}"
+                        echo "✅ AI Agent ECR:   ${env.ECR_AI_AGENT}:${env.BUILD_NUMBER}"
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // STAGE 3: DOCKER BUILD
+        // =====================================================
+        stage('Docker Build') {
+            steps {
+                echo "🐳 Building AI Troubleshooting Agent image (${env.BUILD_NUMBER})..."
+                sh """
+                    docker build \\
+                        -t ${env.ECR_AI_AGENT}:${env.BUILD_NUMBER} \\
+                        -t ${env.ECR_AI_AGENT}:latest \\
+                        ai-agent/
+                """
+                echo '✅ Docker image built successfully!'
+            }
+        }
+
+        // =====================================================
+        // STAGE 4: UNIT TESTS (INSIDE BUILT CONTAINER)
+        // =====================================================
+        // Uses the built Python 3.12 container so Jenkins host
+        // does not need Python/pip packages installed.
+        // =====================================================
+        stage('Unit Tests') {
+            steps {
+                echo '🧪 Running unit tests inside built container...'
+                sh '''
+                    docker run --rm \
+                        -v "$PWD/ai-agent/tests:/app/tests:ro" \
+                        -v "$PWD/ai-agent/sample_alerts:/app/sample_alerts:ro" \
+                        -v "$PWD/monitoring:/monitoring:ro" \
+                        -w /app \
+                        "${ECR_AI_AGENT}:${BUILD_NUMBER}" \
+                        python -m unittest discover -s tests -v
+                '''
+                echo '✅ All unit tests passed!'
+            }
+        }
+
+        // =====================================================
+        // STAGE 5: SECURITY SCAN (TRIVY)
+        // =====================================================
+        stage('Security Scan') {
+            steps {
+                script {
+                    def hasTrivy = sh(script: "command -v trivy >/dev/null 2>&1", returnStatus: true) == 0
+                    if (hasTrivy) {
+                        echo '🔒 Scanning AI Agent image with Trivy...'
+                        def scanStatus = sh(
+                            script: "trivy image --exit-code 1 --severity CRITICAL --no-progress ${env.ECR_AI_AGENT}:${env.BUILD_NUMBER}",
+                            returnStatus: true
+                        )
+                        if (scanStatus != 0) {
+                            echo '⚠️ WARNING: AI Agent image has CRITICAL vulnerabilities!'
+                            unstable('AI Agent image has CRITICAL vulnerabilities')
+                        } else {
+                            echo '✅ AI Agent image passed security scan.'
+                        }
+                    } else {
+                        echo 'ℹ️ Trivy not installed on Jenkins agent — skipping image scan.'
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // STAGE 6: PUSH TO ECR
+        // =====================================================
+        stage('Push to ECR') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+
+                    echo '🔐 Logging into AWS ECR...'
+                    sh """
+                        aws ecr get-login-password --region ${AWS_REGION} | \\
+                        docker login --username AWS --password-stdin ${env.ECR_REGISTRY}
+                    """
+
+                    echo '📤 Pushing AI Agent images to ECR...'
+                    sh "docker push ${env.ECR_AI_AGENT}:${env.BUILD_NUMBER}"
+                    sh "docker push ${env.ECR_AI_AGENT}:latest"
+                    echo '✅ AI Agent images pushed to ECR!'
+                }
+            }
+        }
+
+        // =====================================================
+        // STAGE 7: DEPLOY TO EKS
+        // =====================================================
+        stage('Deploy to EKS') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+
+                    echo "☸️ Configuring kubectl for EKS cluster '${EKS_CLUSTER_NAME}'..."
+                    sh """
+                        aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION}
+                        kubectl get namespace ${MON_NAMESPACE} >/dev/null 2>&1 || {
+                            echo "ERROR: Namespace '${MON_NAMESPACE}' does not exist. Run Jenkinsfile.infra first."
+                            exit 1
+                        }
+                    """
+
+                    script {
+                        // Optional: sync llm-api-key secret if configured in Jenkins
+                        def hasLlmCred = true
+                        try {
+                            withCredentials([string(credentialsId: 'llm-api-key', variable: 'LLM_CHECK')]) {
+                                echo "✅ Found Jenkins credential 'llm-api-key'."
+                            }
+                        } catch (Exception e) {
+                            hasLlmCred = false
+                            echo "⚠️ Jenkins credential 'llm-api-key' not found — keeping existing ai-agent-secret or running in fallback mode."
+                        }
+
+                        if (hasLlmCred) {
+                            withCredentials([string(credentialsId: 'llm-api-key', variable: 'LLM_API_KEY')]) {
+                                sh '''
+                                    set +x
+                                    kubectl create secret generic ai-agent-secret \
+                                        --from-literal=llm-api-key="${LLM_API_KEY}" \
+                                        -n "${MON_NAMESPACE}" \
+                                        --dry-run=client -o yaml | kubectl apply -f -
+                                '''
+                            }
+                        }
+
+                        // Optional: only update Slack secret if Jenkins cred exists
+                        // (never overwrite an existing working secret with a placeholder)
+                        def hasSlackCred = true
+                        try {
+                            withCredentials([string(credentialsId: 'slack-webhook-url', variable: 'SLACK_CHECK')]) {
+                                echo "✅ Found Jenkins credential 'slack-webhook-url'."
+                            }
+                        } catch (Exception e) {
+                            hasSlackCred = false
+                        }
+
+                        if (hasSlackCred) {
+                            withCredentials([string(credentialsId: 'slack-webhook-url', variable: 'SLACK_WEBHOOK_URL')]) {
+                                sh '''
+                                    set +x
+                                    kubectl create secret generic alertmanager-slack-secret \
+                                        --from-literal=slack-api-url="${SLACK_WEBHOOK_URL}" \
+                                        -n "${MON_NAMESPACE}" \
+                                        --dry-run=client -o yaml | kubectl apply -f -
+                                '''
+                            }
+                        } else {
+                            echo "ℹ️ Using existing 'alertmanager-slack-secret' already in cluster."
+                        }
+
+                        echo '🚀 Applying AI Troubleshooting Agent Kubernetes manifests...'
+                        sh "kubectl apply -f ai-agent/k8s/"
+
+                        sh """
+                            kubectl patch configmap ai-troubleshoot-agent-config -n ${MON_NAMESPACE} \\
+                                --type merge -p '{"data":{"LLM_PROVIDER":"${params.LLM_PROVIDER}"}}'
+                        """
+                        if (params.LLM_MODEL?.trim()) {
+                            def modelVal = params.LLM_MODEL.trim()
+                            sh """
+                                kubectl patch configmap ai-troubleshoot-agent-config -n ${MON_NAMESPACE} \\
+                                    --type merge -p '{"data":{"LLM_MODEL":"${modelVal}"}}'
+                            """
+                        }
+                        if (params.LLM_BASE_URL?.trim()) {
+                            def baseUrlVal = params.LLM_BASE_URL.trim()
+                            sh """
+                                kubectl patch configmap ai-troubleshoot-agent-config -n ${MON_NAMESPACE} \\
+                                    --type merge -p '{"data":{"LLM_BASE_URL":"${baseUrlVal}"}}'
+                            """
+                        }
+
+                        sh """
+                            kubectl set image deployment/ai-troubleshoot-agent \\
+                                agent="${env.ECR_AI_AGENT}:${env.BUILD_NUMBER}" -n ${MON_NAMESPACE}
+                            kubectl rollout restart deployment/ai-troubleshoot-agent -n ${MON_NAMESPACE}
+                            kubectl rollout status deployment/ai-troubleshoot-agent -n ${MON_NAMESPACE} --timeout=180s
+                        """
+
+                        if (params.UPDATE_ALERTMANAGER) {
+                            echo '🔔 Updating Alertmanager webhook route (preserving Grafana externalUrl)...'
+                            sh '''#!/usr/bin/env bash
+set -euo pipefail
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
+helm repo update prometheus-community >/dev/null 2>&1
+
+GRAFANA_URL=$(kubectl get svc prometheus-grafana -n "${MON_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+if [ -z "${GRAFANA_URL}" ]; then
+    GRAFANA_URL=$(kubectl get svc prometheus-grafana -n "${MON_NAMESPACE}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+fi
+
+if [ -n "${GRAFANA_URL}" ]; then
+    helm upgrade prometheus prometheus-community/kube-prometheus-stack \
+        -n "${MON_NAMESPACE}" \
+        -f monitoring/prometheus/values.yaml \
+        --set-string "alertmanager.alertmanagerSpec.externalUrl=http://${GRAFANA_URL}" \
+        --wait --timeout 300s
+else
+    helm upgrade prometheus prometheus-community/kube-prometheus-stack \
+        -n "${MON_NAMESPACE}" \
+        -f monitoring/prometheus/values.yaml \
+        --wait --timeout 300s
+fi
+'''
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // STAGE 8: VERIFY ROLLOUT & SMOKE TEST
+        // =====================================================
+        stage('Verify Rollout') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+
+                    echo '📊 Current AI Agent deployment status:'
+                    sh """
+                        aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION} >/dev/null
+                        kubectl get pods -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent -o wide
+                        kubectl get svc -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent
+                    """
+
+                    script {
+                        if (params.RUN_SMOKE_TEST) {
+                            sh '''#!/usr/bin/env bash
+set -euo pipefail
+POD=$(kubectl get pods -n "${MON_NAMESPACE}" -l app=ai-troubleshoot-agent \
+    -o jsonpath='{.items[0].metadata.name}')
+
+echo "🩺 Checking /healthz inside ${POD}..."
+kubectl exec -n "${MON_NAMESPACE}" "${POD}" -- python -c \
+    "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=10).read().decode())"
+
+echo "🧪 Running dry-run /analyze?post_slack=false with sample OOMKilled alert..."
+kubectl exec -i -n "${MON_NAMESPACE}" "${POD}" -- python -c \
+    "import sys, urllib.request; data = sys.stdin.buffer.read(); req = urllib.request.Request('http://127.0.0.1:8000/analyze?post_slack=false', data=data, headers={'Content-Type': 'application/json'}); print(urllib.request.urlopen(req, timeout=90).read().decode())" \
+    < ai-agent/sample_alerts/oomkilled.json
+'''
+                        }
+                    }
+
+                    echo '✅ AI Troubleshooting Agent verified and running!'
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // POST ACTIONS — Run after pipeline finishes
+    // ---------------------------------------------------------
+    post {
+        success {
+            echo """
+            ✅ ========================================
+            ✅  AI AGENT EKS DEPLOYMENT SUCCESSFUL!
+            ✅ ========================================
+            ✅  Cluster:    ${EKS_CLUSTER_NAME}
+            ✅  Namespace:  ${MON_NAMESPACE}
+            ✅  Image Tag:  ${env.BUILD_NUMBER}
+            ✅  Image:      ${env.ECR_AI_AGENT}:${env.BUILD_NUMBER}
+            ✅  Provider:   ${params.LLM_PROVIDER}
+            ✅ ========================================
+            ✅  Test live Slack alert:
+            ✅    kubectl port-forward svc/ai-troubleshoot-agent 8000:8000 -n ${MON_NAMESPACE}
+            ✅    curl -s -X POST "http://127.0.0.1:8000/analyze?post_slack=true" \\
+            ✅      -H "Content-Type: application/json" -d @ai-agent/sample_alerts/oomkilled.json
+            ✅ ========================================
+            """
+        }
+        failure {
+            echo '❌ Pipeline failed! Fetching AI Agent pod diagnostics...'
+            withCredentials([[$class: 'AmazonWebServicesCredentialsBinding',
+                              credentialsId: 'aws-credentials',
+                              accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                              secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+                sh """
+                    aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION} >/dev/null 2>&1 || true
+                    echo '=== Current Pods ==='
+                    kubectl get pods -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent -o wide || true
+                    echo '=== Describe Pods ==='
+                    kubectl describe pods -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent || true
+                    echo '=== Active AI Agent Logs ==='
+                    kubectl logs -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent --tail=100 || true
+                    echo '=== Previous Crashed AI Agent Logs ==='
+                    kubectl logs -n ${MON_NAMESPACE} -l app=ai-troubleshoot-agent --tail=100 --previous || true
+                """
+            }
+        }
+        always {
+            // Clean up Docker images from Jenkins server to save disk space
+            sh '''
+                if [ -n "${ECR_AI_AGENT:-}" ]; then
+                    docker rmi "${ECR_AI_AGENT}:${BUILD_NUMBER}" "${ECR_AI_AGENT}:latest" 2>/dev/null || true
+                fi
+                docker image prune -f || true
+            '''
+        }
+    }
+}

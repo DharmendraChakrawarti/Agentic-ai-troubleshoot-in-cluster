@@ -1,0 +1,201 @@
+// =============================================================
+//  JENKINSFILE.INFRA.GCP — Infrastructure Pipeline for DC Music (GCP)
+// =============================================================
+//
+//  STAGES (10):
+//    1.  Checkout                  -> Pulls code from GitHub
+//    2.  Setup Remote State        -> Creates GCS bucket for Terraform state (idempotent)
+//    3.  Terraform Init            -> Initializes terraform/gcp with GCS backend
+//    4.  Terraform Validate        -> Validates configuration syntax
+//    5.  Terraform Plan            -> Saves execution plan
+//    6.  Manual Approval           -> Waits for human approval (30 min timeout)
+//    7.  Terraform Apply           -> Provisions VPC, NAT, AR, IAM, GKE, Cloud SQL
+//    8.  Update Kubeconfig         -> Configures kubectl for GKE
+//    9.  Deploy Monitoring Stack   -> Installs Prometheus, Alertmanager, Loki, Promtail, Grafana
+//    10. Deploy ArgoCD GitOps Stack-> Installs ArgoCD & registers dcmusic-gcp-dev App
+//
+//  PREREQUISITES (Jenkins Credentials):
+//    - 'gcp-project-id'    -> Secret text (GCP Project ID)
+//    - 'gcp-sa-key'        -> Secret file (Service Account JSON key)
+//    - 'cloudsql-password' -> Secret text (Cloud SQL MySQL password)
+//    - 'slack-webhook-url' -> Secret text (optional: Slack incoming webhook)
+// =============================================================
+
+pipeline {
+    agent any
+
+    environment {
+        GCP_REGION       = 'asia-south1'
+        GCP_ZONE         = 'asia-south1-a'
+        PROJECT_NAME     = 'dcmusic'
+        GKE_CLUSTER_NAME = 'dcmusic-gke'
+        ENVIRONMENT      = 'dev'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo '📥 Pulling latest code from GitHub...'
+                checkout scm
+            }
+        }
+
+        stage('Setup Remote State') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    dir('terraform/gcp') {
+                        sh '''
+                            gcloud auth activate-service-account --key-file="$GOOGLE_APPLICATION_CREDENTIALS"
+                            gcloud config set project "$GCP_PROJECT_ID"
+                            chmod +x setup-remote-state.sh && ./setup-remote-state.sh
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Init') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    dir('terraform/gcp') {
+                        sh """
+                            terraform init \
+                              -backend-config="bucket=${PROJECT_NAME}-tf-state-\${GCP_PROJECT_ID}" \
+                              -backend-config="prefix=${ENVIRONMENT}/terraform"
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                dir('terraform/gcp') {
+                    sh 'terraform validate'
+                }
+            }
+        }
+
+        stage('Terraform Plan') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'TF_VAR_project_id'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS'),
+                    string(credentialsId: 'cloudsql-password', variable: 'TF_VAR_db_password')
+                ]) {
+                    dir('terraform/gcp') {
+                        sh """
+                            terraform plan \
+                              -var="region=${GCP_REGION}" \
+                              -var="zone=${GCP_ZONE}" \
+                              -var="environment=${ENVIRONMENT}" \
+                              -var="cluster_name=${GKE_CLUSTER_NAME}" \
+                              -out=tfplan
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Manual Approval') {
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: 'Review the GCP Terraform plan above. Proceed with apply?',
+                          ok: 'Apply'
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            steps {
+                withCredentials([
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    dir('terraform/gcp') {
+                        sh 'terraform apply -auto-approve tfplan'
+                    }
+                }
+            }
+        }
+
+        stage('Update Kubeconfig') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID"
+                        kubectl get nodes
+                    """
+                }
+            }
+        }
+
+        stage('Deploy Monitoring Stack') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID"
+                    """
+                    script {
+                        try {
+                            withCredentials([string(credentialsId: 'slack-webhook-url', variable: 'SLACK_WEBHOOK_URL')]) {
+                                sh "chmod +x monitoring/install.sh && bash monitoring/install.sh"
+                            }
+                        } catch (Exception e) {
+                            if (e.toString().contains('slack-webhook-url')) {
+                                echo "⚠️ 'slack-webhook-url' not found — installing monitoring with placeholder Slack secret."
+                                sh "chmod +x monitoring/install.sh && bash monitoring/install.sh"
+                            } else {
+                                throw e
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy ArgoCD GitOps Stack') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID"
+                        chmod +x gitops/argocd/install.sh && bash gitops/argocd/install.sh
+                        kubectl apply -f gitops/apps/dcmusic-gcp-dev.yaml || true
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            dir('terraform/gcp') {
+                sh 'rm -f tfplan'
+            }
+        }
+        success {
+            echo '✅ GCP infrastructure pipeline completed successfully!'
+        }
+        failure {
+            echo '❌ GCP infrastructure pipeline failed! Check the logs above.'
+        }
+    }
+}

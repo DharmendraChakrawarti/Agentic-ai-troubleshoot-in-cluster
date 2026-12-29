@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-troubleshoot-agent-config
+  namespace: monitoring
+  labels:
+    app: ai-troubleshoot-agent
+data:
+  LLM_PROVIDER: "gemini"
+  PROMETHEUS_URL: "http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
+  LOKI_URL: "http://loki.monitoring.svc.cluster.local:3100"
+  ALERTMANAGER_URL: "http://prometheus-kube-prometheus-alertmanager.monitoring.svc.cluster.local:9093"
+  SLACK_CHANNEL: "#dcmusic-alerts"
+  ALLOWED_NAMESPACES: "dcmusic,monitoring"
+  DEDUP_COOLDOWN_SECONDS: "900"
+  MAX_TOOL_STEPS: "6"
+  INVESTIGATION_TIMEOUT_SECONDS: "60"
+  LOKI_LOOKBACK_MINUTES: "15"
+  K8S_ENABLED: "true"

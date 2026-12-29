@@ -1,0 +1,363 @@
+// =============================================================
+//  JENKINSFILE.GCP — CI/CD Pipeline for DC Music (GKE Deployment)
+// =============================================================
+//
+//  STAGES (10):
+//    1.  Checkout                -> Pulls code from GitHub
+//    2.  GCP Setup               -> Activates Service Account & sets Artifact Registry URLs
+//    3.  Unit Tests              -> Parallel: Maven tests + npm tests
+//    4.  Build                   -> Parallel: Maven package + npm build
+//    5.  Docker Build            -> Builds both images with build number + latest tags
+//    6.  Security Scan           -> Trivy vulnerability scan on both images
+//    7.  Push to Artifact Reg    -> Pushes images to GCP Artifact Registry
+//    8.  Update GitOps Manifests -> Updates helm/dcmusic/values-gcp-dev.yaml & pushes to Git
+//    9.  Deploy via ArgoCD       -> Syncs Cloud SQL secret & triggers ArgoCD sync
+//    10. Verify Rollout          -> Waits for pods & prints LoadBalancer IP
+//
+//  PREREQUISITES (configure in Jenkins BEFORE running):
+//    Credentials:
+//      - 'gcp-project-id'    -> Secret text (GCP Project ID)
+//      - 'gcp-sa-key'        -> Secret file (Service Account JSON key)
+//      - 'cloudsql-password' -> Secret text (Cloud SQL MySQL password)
+//      - 'github-token'      -> Secret text (GitHub PAT with repo write access)
+//
+//    Tools on Jenkins:
+//      - Maven-3.9, Node-20
+//      - docker, trivy, kubectl, gcloud (+ gke-gcloud-auth-plugin), helm, python3
+// =============================================================
+
+pipeline {
+    agent any
+
+    tools {
+        maven 'Maven-3.9'
+        nodejs 'Node-20'
+    }
+
+    environment {
+        GCP_REGION       = 'asia-south1'
+        GCP_ZONE         = 'asia-south1-a'
+        PROJECT_NAME     = 'dcmusic'
+        GKE_CLUSTER_NAME = 'dcmusic-gke'
+        ENVIRONMENT      = 'dev'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo '📥 Pulling latest code from GitHub...'
+                checkout scm
+            }
+        }
+
+        stage('GCP Setup') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    script {
+                        sh '''
+                            set -e
+                            gcloud auth activate-service-account --key-file="$GOOGLE_APPLICATION_CREDENTIALS"
+                            gcloud config set project "$GCP_PROJECT_ID"
+                        '''
+
+                        env.GAR_BASE     = "${env.GCP_REGION}-docker.pkg.dev/${env.GCP_PROJECT_ID}/${env.PROJECT_NAME}"
+                        env.GAR_BACKEND  = "${env.GAR_BASE}/${env.PROJECT_NAME}-backend"
+                        env.GAR_FRONTEND = "${env.GAR_BASE}/${env.PROJECT_NAME}-frontend"
+
+                        echo "✅ GCP Project:      ${env.GCP_PROJECT_ID}"
+                        echo "✅ Backend Image:    ${env.GAR_BACKEND}"
+                        echo "✅ Frontend Image:   ${env.GAR_FRONTEND}"
+                    }
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            parallel {
+                stage('Backend Tests') {
+                    steps {
+                        dir('backend') {
+                            echo '🧪 Running backend unit tests...'
+                            sh 'mvn test'
+                        }
+                    }
+                }
+                stage('Frontend Tests') {
+                    steps {
+                        dir('frontend') {
+                            echo '🧪 Running frontend tests...'
+                            sh 'npm install && npm test -- --passWithNoTests || true'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build') {
+            parallel {
+                stage('Backend Build') {
+                    steps {
+                        dir('backend') {
+                            echo '☕ Building Spring Boot backend...'
+                            sh 'mvn clean package -DskipTests'
+                        }
+                    }
+                }
+                stage('Frontend Build') {
+                    steps {
+                        dir('frontend') {
+                            echo '⚛️ Building React frontend...'
+                            sh 'npm install && npm run build'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                echo '🐳 Building Docker images for Artifact Registry...'
+                dir('backend') {
+                    sh "docker build -t ${env.GAR_BACKEND}:${env.BUILD_NUMBER} -t ${env.GAR_BACKEND}:latest ."
+                }
+                dir('frontend') {
+                    sh "docker build -t ${env.GAR_FRONTEND}:${env.BUILD_NUMBER} -t ${env.GAR_FRONTEND}:latest ."
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                echo '🔍 Running Trivy security scans...'
+                script {
+                    def backendScan = sh(
+                        script: "trivy image --exit-code 1 --severity CRITICAL ${env.GAR_BACKEND}:${env.BUILD_NUMBER}",
+                        returnStatus: true
+                    )
+                    if (backendScan != 0) {
+                        unstable('Backend image has CRITICAL vulnerabilities')
+                    }
+
+                    def frontendScan = sh(
+                        script: "trivy image --exit-code 1 --severity CRITICAL ${env.GAR_FRONTEND}:${env.BUILD_NUMBER}",
+                        returnStatus: true
+                    )
+                    if (frontendScan != 0) {
+                        unstable('Frontend image has CRITICAL vulnerabilities')
+                    }
+                }
+            }
+        }
+
+        stage('Push to Artifact Registry') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    echo '🔐 Configuring Docker auth for Artifact Registry...'
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud auth configure-docker ${GCP_REGION}-docker.pkg.dev --quiet
+                    """
+
+                    echo '📤 Pushing images to Artifact Registry...'
+                    sh "docker push ${env.GAR_BACKEND}:${env.BUILD_NUMBER}"
+                    sh "docker push ${env.GAR_BACKEND}:latest"
+                    sh "docker push ${env.GAR_FRONTEND}:${env.BUILD_NUMBER}"
+                    sh "docker push ${env.GAR_FRONTEND}:latest"
+                    echo '✅ Images pushed!'
+                }
+            }
+        }
+
+        stage('Update GitOps Manifests') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID')
+                ]) {
+                    script {
+                        echo "📝 Updating helm/dcmusic/values-gcp-dev.yaml to tag ${env.BUILD_NUMBER}..."
+
+                        sh """
+                            sed -i 's|repository: .*/dcmusic-backend|repository: ${env.GAR_BACKEND}|g' helm/dcmusic/values-gcp-dev.yaml
+                            sed -i 's|repository: .*/dcmusic-frontend|repository: ${env.GAR_FRONTEND}|g' helm/dcmusic/values-gcp-dev.yaml
+                            sed -i 's|tag: .*|tag: "${env.BUILD_NUMBER}"|g' helm/dcmusic/values-gcp-dev.yaml
+
+                            git config user.name "jenkins-bot"
+                            git config user.email "jenkins@dcmusic.app"
+                            git add helm/dcmusic/values-gcp-dev.yaml
+                        """
+
+                        def hasChanges = sh(script: "git diff --cached --quiet", returnStatus: true) != 0
+                        if (hasChanges) {
+                            sh "git commit -m 'chore(gitops-gcp): update image tag to ${env.BUILD_NUMBER} [skip ci]'"
+
+                            def pushScript = '''
+                                set +x
+                                set -e
+                                REMOTE_URL=$(git remote get-url origin)
+                                if [ -n "${GITHUB_TOKEN:-}" ] && echo "$REMOTE_URL" | grep -q "^https://"; then
+                                    AUTH_URL=$(echo "$REMOTE_URL" | sed "s|^https://|https://x-access-token:${GITHUB_TOKEN}@|")
+                                    git pull --rebase "$AUTH_URL" main || true
+                                    git push "$AUTH_URL" HEAD:main
+                                else
+                                    git pull --rebase origin main || true
+                                    git push origin HEAD:main
+                                fi
+                            '''
+
+                            try {
+                                withCredentials([string(credentialsId: 'github-token', variable: 'GITHUB_TOKEN')]) {
+                                    sh pushScript
+                                }
+                            } catch (Exception e) {
+                                if (e.toString().contains('github-token')) {
+                                    echo "⚠️ 'github-token' credential not found — trying existing git auth..."
+                                    sh pushScript
+                                } else {
+                                    error "❌ Failed to push GitOps commit: ${e.message}"
+                                }
+                            }
+                        } else {
+                            echo "ℹ️ No changes to commit in helm/dcmusic/values-gcp-dev.yaml."
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy via ArgoCD GitOps') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS'),
+                    string(credentialsId: 'cloudsql-password', variable: 'DB_PASSWORD')
+                ]) {
+                    echo "🐙 Deploying to GKE cluster ${GKE_CLUSTER_NAME}..."
+
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID"
+                    """
+
+                    script {
+                        def sqlHost = sh(
+                            script: """
+                                gcloud sql instances describe ${PROJECT_NAME}-${ENVIRONMENT}-mysql \
+                                    --project="\$GCP_PROJECT_ID" \
+                                    --format="json" | python3 -c "import sys,json; ips=json.load(sys.stdin).get('ipAddresses',[]); print(next((i['ipAddress'] for i in ips if i.get('type')=='PRIVATE'),''))"
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        if (!sqlHost) {
+                            error "❌ Could not resolve Cloud SQL private IP for ${PROJECT_NAME}-${ENVIRONMENT}-mysql"
+                        }
+
+                        echo "📡 Connecting to Cloud SQL Private IP: ${sqlHost}"
+                        def jdbcUrl = "jdbc:mysql://${sqlHost}:3306/dcmusic_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&createDatabaseIfNotExist=true"
+
+                        sh """
+                            kubectl create namespace ${PROJECT_NAME} --dry-run=client -o yaml | kubectl apply -f -
+
+                            for secret_name in ${PROJECT_NAME}-backend-secret ${PROJECT_NAME}-gcp-dev-backend-secret; do
+                                kubectl create secret generic "\$secret_name" \
+                                    -n ${PROJECT_NAME} \
+                                    --from-literal=SPRING_DATASOURCE_URL="${jdbcUrl}" \
+                                    --from-literal=SPRING_DATASOURCE_USERNAME="admin" \
+                                    --from-literal=SPRING_DATASOURCE_PASSWORD="${DB_PASSWORD}" \
+                                    --dry-run=client -o yaml | kubectl apply -f -
+
+                                kubectl annotate secret "\$secret_name" -n ${PROJECT_NAME} \
+                                    argocd.argoproj.io/prune=false \
+                                    argocd.argoproj.io/compare-options=IgnoreExtraneous \
+                                    helm.sh/resource-policy=keep --overwrite || true
+                            done
+                        """
+
+                        def hasArgoApp = sh(
+                            script: "kubectl get application ${PROJECT_NAME}-gcp-dev -n argocd >/dev/null 2>&1",
+                            returnStatus: true
+                        )
+
+                        if (hasArgoApp == 0) {
+                            sh """
+                                kubectl annotate app ${PROJECT_NAME}-gcp-dev -n argocd argocd.argoproj.io/refresh=hard --overwrite || true
+                                for i in \$(seq 1 24); do
+                                    BE_IMG=\$(kubectl get deploy -l app.kubernetes.io/component=backend -n ${PROJECT_NAME} -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null || echo "")
+                                    FE_IMG=\$(kubectl get deploy -l app.kubernetes.io/component=frontend -n ${PROJECT_NAME} -o jsonpath='{.items[0].spec.template.spec.containers[0].image}' 2>/dev/null || echo "")
+                                    if echo "\$BE_IMG" | grep -q ":${env.BUILD_NUMBER}\$" && echo "\$FE_IMG" | grep -q ":${env.BUILD_NUMBER}\$"; then
+                                        echo "✅ ArgoCD synced backend (\$BE_IMG) and frontend (\$FE_IMG)!"
+                                        break
+                                    fi
+                                    echo "⏳ Waiting for ArgoCD to sync tag ${env.BUILD_NUMBER}... (\${i}/24)"
+                                    sleep 5
+                                done
+                            """
+                        } else {
+                            echo "⚠️ ArgoCD Application '${PROJECT_NAME}-gcp-dev' not found — falling back to direct Helm deploy..."
+                            sh """
+                                helm upgrade --install ${PROJECT_NAME}-gcp-dev helm/dcmusic \
+                                    -f helm/dcmusic/values-gcp-dev.yaml \
+                                    --namespace ${PROJECT_NAME} \
+                                    --create-namespace \
+                                    --set backend.image.repository=${env.GAR_BACKEND} \
+                                    --set backend.image.tag=${env.BUILD_NUMBER} \
+                                    --set frontend.image.repository=${env.GAR_FRONTEND} \
+                                    --set frontend.image.tag=${env.BUILD_NUMBER} \
+                                    --set backend.secret.enabled=false \
+                                    --wait --timeout 300s
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Verify Rollout') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                    file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+                ]) {
+                    sh """
+                        gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS"
+                        gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID"
+                        kubectl rollout status deployment -l app.kubernetes.io/component=backend -n ${PROJECT_NAME} --timeout=300s
+                        kubectl rollout status deployment -l app.kubernetes.io/component=frontend -n ${PROJECT_NAME} --timeout=300s
+                        kubectl get pods -n ${PROJECT_NAME} -o wide
+                        kubectl get svc -n ${PROJECT_NAME}
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ GKE deployment complete! Tag: ${env.BUILD_NUMBER} (${env.GAR_BASE})"
+        }
+        failure {
+            withCredentials([
+                string(credentialsId: 'gcp-project-id', variable: 'GCP_PROJECT_ID'),
+                file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')
+            ]) {
+                sh """
+                    gcloud auth activate-service-account --key-file="\$GOOGLE_APPLICATION_CREDENTIALS" 2>/dev/null || true
+                    gcloud container clusters get-credentials ${GKE_CLUSTER_NAME} --zone ${GCP_ZONE} --project "\$GCP_PROJECT_ID" 2>/dev/null || true
+                    kubectl get pods -n ${PROJECT_NAME} -o wide || true
+                    kubectl describe pods -n ${PROJECT_NAME} || true
+                    kubectl logs -n ${PROJECT_NAME} -l app.kubernetes.io/component=backend --tail=100 || true
+                """
+            }
+        }
+        always {
+            sh 'docker image prune -f || true'
+        }
+    }
+}

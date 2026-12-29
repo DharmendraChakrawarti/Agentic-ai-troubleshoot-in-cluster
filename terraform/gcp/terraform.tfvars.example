@@ -1,0 +1,55 @@
+# =============================================================
+#  EXAMPLE VARIABLE VALUES — DC Music on GCP (GKE + Cloud SQL)
+# =============================================================
+# Copy this file to terraform.tfvars and fill in your values:
+#   cp terraform.tfvars.example terraform.tfvars
+#
+# IMPORTANT: Never commit terraform.tfvars to source control.
+#            It contains your database password.
+#
+# COST NOTES (asia-south1 approximate, before Free Trial credits):
+#   - Zonal GKE control plane: $0/mo (1 free zonal cluster per billing account)
+#   - e2-medium nodes x2:      ~$48/mo (2 vCPU, 4 GiB RAM each; cheaper with Spot)
+#   - Cloud NAT:               ~$1-5/mo + data processing (low dev traffic)
+#   - Cloud SQL db-f1-micro:   ~$9-12/mo (10 GB PD_SSD)
+#   - Artifact Registry:       $0.10/GB/mo (first 0.5 GB free)
+# =============================================================
+
+# General
+project_id   = "your-gcp-project-id" # !! CHANGE THIS
+region       = "asia-south1"
+zone         = "asia-south1-a"
+project_name = "dcmusic"
+environment  = "dev"
+
+# -------------------------------------------------------
+# VPC & Networking
+# -------------------------------------------------------
+vpc_subnet_cidr   = "10.1.10.0/24"
+pods_cidr         = "10.2.0.0/16"
+services_cidr     = "10.3.0.0/20"
+psa_prefix_length = 20
+
+# -------------------------------------------------------
+# GKE Configuration
+# -------------------------------------------------------
+cluster_name       = "dcmusic-gke"
+release_channel    = "REGULAR"
+node_machine_type  = "e2-medium"
+node_desired_count = 2
+node_min_count     = 1
+node_max_count     = 3
+node_disk_size_gb  = 30
+node_disk_type     = "pd-standard"
+use_spot_nodes     = false # Set true to cut dev node cost ~60-80%
+
+# -------------------------------------------------------
+# Cloud SQL (MySQL 8.0) Configuration
+# -------------------------------------------------------
+db_tier                = "db-f1-micro"
+db_disk_size_gb        = 10
+db_name                = "dcmusic_db"
+db_username            = "admin"
+db_password            = "YourSecurePassword123!" # !! CHANGE THIS
+db_backup_enabled      = true
+db_deletion_protection = false
