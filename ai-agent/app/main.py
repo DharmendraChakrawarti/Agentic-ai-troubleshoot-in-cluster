@@ -22,6 +22,8 @@ from app.tools.registry import ToolRegistry
 from app.tools.runbooks import AlertRunbookStore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# Prevent httpx from logging full Slack webhook URLs at INFO level
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("ai_agent.api")
 
 settings = Settings.from_env()
