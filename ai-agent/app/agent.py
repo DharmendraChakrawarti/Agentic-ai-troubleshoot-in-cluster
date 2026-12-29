@@ -161,17 +161,15 @@ class TroubleshootingAgent:
         evidence: list[str] = []
         runbook_ref = ""
 
-        rb_raw = json.loads(self._tools.execute("get_alert_runbook", {"alertname": alert.alertname}))
+        rb_raw = self._tools.execute_raw("get_alert_runbook", {"alertname": alert.alertname})
         tools_used.append("get_alert_runbook")
         rb_entry = rb_raw.get("runbook") if rb_raw.get("found") else None
         if isinstance(rb_entry, dict):
             runbook_ref = f"{rb_entry.get('source', '')}#{rb_entry.get('alertname', '')}"
 
-        k8s_raw = json.loads(
-            self._tools.execute(
-                "get_k8s_pod_diagnostics",
-                {"namespace": alert.namespace, "pod": alert.pod, "container": alert.container, "tail_lines": 30},
-            )
+        k8s_raw = self._tools.execute_raw(
+            "get_k8s_pod_diagnostics",
+            {"namespace": alert.namespace, "pod": alert.pod, "container": alert.container, "tail_lines": 30},
         )
         tools_used.append("get_k8s_pod_diagnostics")
         if "error" in k8s_raw:
@@ -193,7 +191,7 @@ class TroubleshootingAgent:
         safe_container = re.sub(r'[^a-zA-Z0-9._-]', '', alert.container)
         container_filter = f', container="{safe_container}"' if safe_container else ""
         logql = f'{{namespace="{safe_ns}"{container_filter}}} |~ "(?i)error|exception|oom|timeout|502|503|504"'
-        loki_raw = json.loads(self._tools.execute("query_loki", {"logql": logql, "minutes": 15, "limit": 5}))
+        loki_raw = self._tools.execute_raw("query_loki", {"logql": logql, "minutes": 15, "limit": 5})
         tools_used.append("query_loki")
         if "error" in loki_raw:
             evidence.append(f"Loki check unavailable: {loki_raw['error']}")

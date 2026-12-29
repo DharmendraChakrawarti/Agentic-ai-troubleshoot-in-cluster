@@ -103,6 +103,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+def _redact_obj(value: Any) -> Any:
+    """Recursively redact secrets inside dicts/lists/strings while keeping valid structure."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: _redact_obj(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_obj(item) for item in value]
+    return value
+
+
 class ToolRegistry:
     def __init__(
         self,
@@ -122,8 +133,8 @@ class ToolRegistry:
     def definitions(self) -> list[dict[str, Any]]:
         return TOOL_DEFINITIONS
 
-    def execute(self, name: str, args: dict[str, Any]) -> str:
-        """Dispatch a tool call safely and return redacted, size-bounded JSON text."""
+    def execute_raw(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch a tool call safely and return a redacted Python dict (never broken JSON)."""
         try:
             if name == "query_prometheus":
                 raw = self._prometheus.query(str(args.get("promql", "")))
@@ -148,5 +159,31 @@ class ToolRegistry:
         except Exception as exc:
             raw = {"error": f"Tool '{name}' raised an error: {exc}"}
 
-        serialized = json.dumps(raw, ensure_ascii=False, default=str)
-        return truncate_text(redact_secrets(serialized), self._max_output_chars)
+        return _redact_obj(raw)
+
+    def execute(self, name: str, args: dict[str, Any]) -> str:
+        """Dispatch a tool call safely and return redacted, size-bounded VALID JSON text."""
+        cleaned = self.execute_raw(name, args)
+        serialized = json.dumps(cleaned, ensure_ascii=False, default=str)
+        if len(serialized) <= self._max_output_chars:
+            return serialized
+
+        # First shrink large embedded log strings inside K8s diagnostics
+        if isinstance(cleaned.get("logs"), dict):
+            cleaned["logs"] = {
+                k: truncate_text(str(v), max(400, self._max_output_chars // 4))
+                for k, v in cleaned["logs"].items()
+            }
+            serialized = json.dumps(cleaned, ensure_ascii=False, default=str)
+            if len(serialized) <= self._max_output_chars:
+                return serialized
+
+        # Final fallback: always return valid JSON wrapper around truncated preview
+        return json.dumps(
+            {
+                "truncated": True,
+                "original_chars": len(serialized),
+                "preview": truncate_text(serialized, max(200, self._max_output_chars - 120)),
+            },
+            ensure_ascii=False,
+        )

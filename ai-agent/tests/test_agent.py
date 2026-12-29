@@ -231,6 +231,44 @@ class TestAIAgent(unittest.TestCase):
         self.assertTrue(any("exit 137" in e for e in report.evidence))
         self.assertFalse(any("supersecretvalue" in e for e in report.evidence))
 
+    def test_large_k8s_output_never_breaks_json_or_fallback(self) -> None:
+        class _HugeK8s:
+            def get_pod_diagnostics(self, namespace, pod="", container="", tail_lines=50):
+                return {
+                    "namespace": namespace,
+                    "pods": [
+                        {
+                            "name": "dcmusic-backend-big-1",
+                            "phase": "Running",
+                            "containers": [
+                                {
+                                    "name": "backend",
+                                    "ready": False,
+                                    "restarts": 5,
+                                    "last_terminated": {"reason": "OOMKilled", "exit_code": 137},
+                                }
+                            ],
+                        }
+                    ],
+                    "events": [],
+                    "logs": {"current_logs": ("INFO line password=leakme123\n" * 400)},
+                }
+
+        registry = ToolRegistry(_FakePrometheus(), _FakeLoki(), _HugeK8s(), AlertRunbookStore(RUNBOOKS_DIR), max_output_chars=4000)
+        # execute() must always return VALID JSON even when oversized
+        text = registry.execute("get_k8s_pod_diagnostics", {"namespace": "dcmusic"})
+        parsed = json.loads(text)
+        self.assertNotIn("leakme123", text)
+        self.assertIn("pods", parsed if "pods" in parsed else parsed.get("preview", ""))
+
+        # fallback triage must never raise JSONDecodeError on oversized output
+        payload = json.loads(SAMPLE_OOM.read_text(encoding="utf-8"))
+        alert = parse_alertmanager_payload(payload)[0]
+        agent = TroubleshootingAgent(Settings(llm_api_key=""), registry)
+        report = agent.investigate(alert)
+        self.assertEqual(report.mode, "fallback")
+        self.assertTrue(any("exit 137" in e for e in report.evidence))
+
 
 if __name__ == "__main__":
     unittest.main()
